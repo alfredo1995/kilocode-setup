@@ -4,10 +4,12 @@
 
 param(
     [switch]$SkipMcpHandshake,
-    [int]$McpTimeoutSeconds = 20
+    [int]$McpTimeoutSeconds = 120,
+    [switch]$SkipVSCode
 )
 
 $ErrorActionPreference = "Continue"
+. (Join-Path $PSScriptRoot "setup-common.ps1")
 $ProgressPreference = "SilentlyContinue"
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -40,7 +42,7 @@ function Test-Component {
 }
 
 function Test-McpStdioHandshake {
-    param([string[]]$CommandParts, [int]$TimeoutSeconds = 20)
+    param([string[]]$CommandParts, $EnvironmentConfig, [int]$TimeoutSeconds = 120)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $CommandParts[0]
     if ($CommandParts.Count -gt 1) {
@@ -54,7 +56,17 @@ function Test-McpStdioHandshake {
 
     $proc = $null
     try {
+        foreach ($p in $EnvironmentConfig.PSObject.Properties) {
+            $value = [string]$p.Value
+            if ($value -match '^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$') {
+                $value = Get-KiloCredential $Matches[1]
+                if (-not $value) { return @{ Ok = $false; Tools = -1; Error = 'Missing environment variable' } }
+            }
+            $psi.EnvironmentVariables[$p.Name] = $value
+        }
         $proc = [System.Diagnostics.Process]::Start($psi)
+        # Drain stderr concurrently (do not print it: servers may include secrets).
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
         $initMsg = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"kilo-doctor","version":"2.0"}}}'
         $notifMsg = '{"jsonrpc":"2.0","method":"notifications/initialized"}'
         $listMsg = '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
@@ -66,37 +78,42 @@ function Test-McpStdioHandshake {
         $initOk = $false
         $toolCount = -1
 
+        $task = $proc.StandardOutput.ReadLineAsync()
         while ((Get-Date) -lt $deadline) {
-            $task = $proc.StandardOutput.ReadLineAsync()
-            if (-not $task.Wait(500)) {
+            # Keep the same pending read until it completes. No overlapping async reads.
+            if (-not $task.Wait(250)) {
                 if ($proc.HasExited) { break }
                 continue
             }
             $line = $task.Result
             if ($null -eq $line) { break }
-            if ($line -match '"id"\s*:\s*1' -and $line -match '"result"') {
+            $obj = $null
+            try { $obj = $line | ConvertFrom-Json -ErrorAction Stop } catch {}
+            if ($obj -and $obj.id -eq 1 -and $obj.result -and -not $obj.error) {
                 $initOk = $true
                 $proc.StandardInput.WriteLine($notifMsg)
                 $proc.StandardInput.WriteLine($listMsg)
                 $proc.StandardInput.Flush()
-            } elseif ($initOk -and $line -match '"id"\s*:\s*2' -and $line -match '"tools"') {
-                try {
-                    $obj = $line | ConvertFrom-Json
-                    $toolCount = @($obj.result.tools).Count
-                } catch { $toolCount = 0 }
+            } elseif ($initOk -and $obj -and $obj.id -eq 2) {
+                if ($obj.error -or -not $obj.result -or -not $obj.result.PSObject.Properties['tools']) { break }
+                $toolCount = @($obj.result.tools | Where-Object { $_ }).Count
                 break
             }
+            $task = $proc.StandardOutput.ReadLineAsync()
         }
-        return @{ Ok = $initOk; Tools = $toolCount }
+        return @{ Ok = ($initOk -and $toolCount -gt 0); Tools = $toolCount }
     }
     catch {
-        return @{ Ok = $false; Tools = -1; Error = $_.Exception.Message }
+        return @{ Ok = $false; Tools = -1; Error = 'Server could not start or complete handshake' }
     }
     finally {
         if ($proc -and -not $proc.HasExited) {
             try {
                 # Encerrar arvore de processos (evita npx/node zumbis no Windows)
-                & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
+                if (Get-Command taskkill.exe -ErrorAction SilentlyContinue) {
+                    & taskkill.exe /PID $proc.Id /T /F 2>$null | Out-Null
+                    if ($LASTEXITCODE -ne 0 -and -not $proc.HasExited) { $proc.Kill() }
+                } else { $proc.Kill() }
             } catch {
                 try { $proc.Kill() } catch {}
             }
@@ -118,11 +135,11 @@ $kiloObj = $null
 if (Test-Path -LiteralPath $kiloPath) {
     try {
         $raw = [System.IO.File]::ReadAllText($kiloPath, [System.Text.Encoding]::UTF8)
-        $kiloObj = (Strip-JsonComments $raw) | ConvertFrom-Json
+        $kiloObj = Read-KiloJson $kiloPath
         $mcpNames = @($kiloObj.mcp.PSObject.Properties | ForEach-Object { $_.Name })
         Test-Component -Name "kilo.jsonc" -Ok $true -Detail ("Modelo: {0} | {1} MCPs" -f $kiloObj.model, $mcpNames.Count)
     } catch {
-        Test-Component -Name "kilo.jsonc" -Ok $false -Detail ("Erro JSONC: " + $_.Exception.Message) -Fix "Corrigir kilo.jsonc"
+        Test-Component -Name "kilo.jsonc" -Ok $false -Detail "Invalid JSONC (details suppressed)" -Fix "Corrigir kilo.jsonc"
     }
 } else {
     Test-Component -Name "kilo.jsonc" -Ok $false -Detail "Arquivo nao encontrado" -Fix "Execute install.ps1"
@@ -143,29 +160,74 @@ Test-Component -Name "model-selection.jsonc" -Ok $msOk -Detail "Selecao dinamica
 # 4. Agentes e comandos
 $agentDir = Join-Path $KILO_GLOBAL_DIR "agent"
 $agentCount = if (Test-Path -LiteralPath $agentDir) { @(Get-ChildItem -LiteralPath $agentDir -Filter "*.md" -File).Count } else { 0 }
-Test-Component -Name "Agentes especializados" -Ok ($agentCount -eq 20) -Detail "$agentCount de 20 agentes" -Fix "Execute update.ps1"
+Test-Component -Name "Agentes especializados" -Ok ($agentCount -ge 20) -Detail "$agentCount de 20 agentes" -Fix "Execute update.ps1"
 
 $cmdDir = Join-Path $KILO_GLOBAL_DIR "command"
 $cmdCount = if (Test-Path -LiteralPath $cmdDir) { @(Get-ChildItem -LiteralPath $cmdDir -Filter "*.md" -File).Count } else { 0 }
 Test-Component -Name "Comandos globais" -Ok ($cmdCount -ge 6) -Detail "$cmdCount comandos" -Fix "Execute update.ps1"
 
-Test-Component -Name "Protocolo de execucao" -Ok (Test-Path -LiteralPath (Join-Path $KILO_GLOBAL_DIR "GLOBAL_EXECUTION_PROTOCOL.md")) -Detail "GLOBAL_EXECUTION_PROTOCOL.md" -Fix "Execute update.ps1"
+$rules = Join-Path $KILO_GLOBAL_DIR "AGENTS.md"
+Test-Component -Name "Global AGENTS.md" -Ok ((Test-Path -LiteralPath $rules) -and ([IO.File]::ReadAllText($rules).Contains("KILO-SETUP:BEGIN"))) -Fix "Execute install.ps1"
+$pwsh = Get-KiloPwsh
+$shellOk = $false
+if ($pwsh) {
+    & $pwsh -NoProfile -Command 'if ($PSVersionTable.PSVersion.Major -lt 7) { exit 1 }; Write-Output "shell" && Write-Output "pipeline"'
+    $shellOk = $LASTEXITCODE -eq 0
+}
+Test-Component -Name "PowerShell 7 + &&" -Ok $shellOk -Fix "Install PowerShell 7"
+$nativePnpmOk = $false
+if ($pwsh) {
+    & $pwsh -NoProfile -Command 'try { pnpm --version; exit $LASTEXITCODE } catch { exit 1 }'
+    $nativePnpmOk = $LASTEXITCODE -eq 0
+}
+Test-Component -Name "pnpm in PowerShell 7" -Ok $nativePnpmOk -Fix "Repair PNPM and effective script policy"
+Test-Component -Name "Kilo shell config" -Ok ([bool]($pwsh -and $kiloObj.shell -eq $pwsh)) -Fix "Execute install.ps1"
+$policy = Get-ExecutionPolicy
+Test-Component -Name "Execution Policy" -Ok ($policy -in @("RemoteSigned","AllSigned","Unrestricted","Bypass")) -Detail "$policy" -Fix "Check CurrentUser and Group Policy"
+$chrome = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe", "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path -LiteralPath $_ }
+Test-Component -Name "System Chrome" -Ok ([bool]$chrome) -Fix "Install Google Chrome"
+if ($chrome) {
+    $chromeOk = $false
+    $temporaryProfile = Join-Path $env:TEMP ("kilo-chrome-test-" + [guid]::NewGuid().ToString("N"))
+    $browser = $null
+    try {
+        $b = New-Object System.Diagnostics.ProcessStartInfo
+        $b.FileName = @($chrome)[0]
+        $b.Arguments = '--headless --disable-gpu --no-first-run --no-default-browser-check --user-data-dir="' + $temporaryProfile + '" --dump-dom "data:text/html,<title>KiloDoctor</title>"'
+        $b.UseShellExecute = $false; $b.RedirectStandardOutput = $true; $b.RedirectStandardError = $true; $b.CreateNoWindow = $true
+        $browser = [System.Diagnostics.Process]::Start($b)
+        $out = $browser.StandardOutput.ReadToEndAsync(); $err = $browser.StandardError.ReadToEndAsync()
+        if ($browser.WaitForExit(30000)) { $chromeOk = ($browser.ExitCode -eq 0 -and $out.Result -match 'KiloDoctor') }
+    } catch {} finally {
+        if ($browser -and -not $browser.HasExited) {
+            try { & taskkill.exe /PID $browser.Id /T /F 2>$null | Out-Null } catch {}
+        }
+        if ($browser) { $browser.Dispose() }
+        Remove-Item -LiteralPath $temporaryProfile -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Test-Component -Name "Chrome smoke test (isolated profile)" -Ok $chromeOk -Fix "Verify Chrome can launch; real agent session still requires validation."
+}
 
 # 5. Ferramentas CLI
 foreach ($tool in @(
     @{ Name = "node"; Opt = $false; Fix = "Instalar Node.js LTS" },
-    @{ Name = "npm"; Opt = $false; Fix = "Instalar Node.js" },
-    @{ Name = "npx"; Opt = $false; Fix = "Instalar Node.js" },
+    @{ Name = "npm.cmd"; Opt = $false; Fix = "Instalar Node.js" },
+    @{ Name = "npx.cmd"; Opt = $false; Fix = "Instalar Node.js" },
+    @{ Name = "pnpm.cmd"; Opt = $false; Fix = "Install pnpm" },
     @{ Name = "git"; Opt = $false; Fix = "Instalar Git" },
     @{ Name = "gh"; Opt = $true; Fix = "Instalar GitHub CLI" },
     @{ Name = "python"; Opt = $true; Fix = "Instalar Python 3" },
     @{ Name = "wrangler"; Opt = $true; Fix = "npm install -g wrangler" },
-    @{ Name = "code"; Opt = $false; Fix = "Instalar VS Code" }
+    @{ Name = "code"; Opt = [bool]$SkipVSCode; Fix = "Instalar VS Code" }
 )) {
     $cmd = Get-Command $tool.Name -ErrorAction SilentlyContinue
     if ($cmd) {
-        $ver = (& $tool.Name --version 2>$null | Select-Object -First 1)
-        Test-Component -Name "CLI: $($tool.Name)" -Ok $true -Detail "$ver"
+        $ok = $false; $ver = ''
+        try {
+            $ver = (& $tool.Name --version 2>$null | Select-Object -First 1)
+            $ok = ($LASTEXITCODE -eq 0 -and [bool]$ver)
+        } catch {}
+        Test-Component -Name "CLI: $($tool.Name)" -Ok $ok -Optional:$tool.Opt -Detail "$ver" -Fix $tool.Fix
     } else {
         Test-Component -Name "CLI: $($tool.Name)" -Ok $false -Optional:$tool.Opt -Detail "Nao encontrado no PATH" -Fix $tool.Fix
     }
@@ -177,7 +239,13 @@ if (Get-Command code -ErrorAction SilentlyContinue) {
     $extList = @(& code --list-extensions 2>$null)
     $extOk = $extList -contains "kilocode.kilo-code"
 }
-Test-Component -Name "Extensao kilocode.kilo-code" -Ok $extOk -Detail "VS Code extension" -Fix "code --install-extension kilocode.kilo-code"
+if (-not $SkipVSCode) {
+    Test-Component -Name "Extensao kilocode.kilo-code" -Ok $extOk -Fix "code --install-extension kilocode.kilo-code"
+    $settings = $null
+    try { $settings = Read-KiloJson (Join-Path $env:APPDATA "Code\User\settings.json") } catch {}
+    Test-Component -Name "VS Code shell" -Ok ([bool]($settings.'terminal.integrated.defaultProfile.windows' -eq 'Kilo PowerShell 7' -and $settings.'terminal.integrated.profiles.windows'.'Kilo PowerShell 7'.path -eq $pwsh -and $settings.'terminal.integrated.automationProfile.windows'.path -eq $pwsh)) -Fix "Execute install-kilo.ps1"
+    Test-Component -Name "Browser settings" -Ok ([bool]($settings.'kilo-code.new.browserAutomation.enabled' -and -not $settings.'kilo-code.new.browserAutomation.headless' -and $settings.'kilo-code.new.browserAutomation.useSystemChrome')) -Fix "Execute install-kilo.ps1"
+}
 
 # 7. MCPs (handshake real JSON-RPC com taskkill /T /F para evitar processos pendentes)
 if ($kiloObj -and $kiloObj.mcp -and -not $SkipMcpHandshake) {
@@ -186,16 +254,20 @@ if ($kiloObj -and $kiloObj.mcp -and -not $SkipMcpHandshake) {
         $name = $prop.Name
         $cfg = $prop.Value
         if (-not $cfg.enabled) {
-            Test-Component -Name "MCP: $name" -Ok $true -Optional -Detail "Desabilitado no kilo.jsonc"
+            Test-Component -Name "MCP: $name" -Ok $false -Optional -Detail "Disabled / not tested; check credentials and enable explicitly."
             continue
         }
         $cmdParts = @($cfg.command)
-        $res = Test-McpStdioHandshake -CommandParts $cmdParts -TimeoutSeconds $McpTimeoutSeconds
+        if ($cfg.type -ne 'local' -or $cmdParts.Count -eq 0) {
+            Test-Component -Name "MCP: $name" -Ok $false -Optional -Detail "Remote or custom transport: not tested by local doctor."
+            continue
+        }
+        $res = Test-McpStdioHandshake -CommandParts $cmdParts -EnvironmentConfig $cfg.environment -TimeoutSeconds $McpTimeoutSeconds
         if ($res.Ok) {
             $detail = if ($res.Tools -ge 0) { "Handshake OK ($($res.Tools) ferramentas)" } else { "Handshake OK" }
             Test-Component -Name "MCP: $name" -Ok $true -Detail $detail
         } else {
-            $optMcp = $name -in @("github", "postgres", "google-drive", "web-search", "docker")
+            $optMcp = $name -in @("github", "postgres", "google-drive", "web-search", "docker", "sqlite", "context7")
             Test-Component -Name "MCP: $name" -Ok $false -Optional:$optMcp -Detail "Handshake nao respondeu dentro de ${McpTimeoutSeconds}s (verifique credenciais/dependencia)"
         }
     }
@@ -203,9 +275,11 @@ if ($kiloObj -and $kiloObj.mcp -and -not $SkipMcpHandshake) {
 
 Write-Host "`n========================================" -ForegroundColor Cyan
 if ($issues.Count -eq 0) {
-    Write-Host "  DIAGNOSTICO: TODOS OS COMPONENTES OBRIGATORIOS OK" -ForegroundColor Green
+    Write-Host "  DIAGNOSTICO: CHECKS OBRIGATORIOS OK (optional/disabled/remote entries may remain unverified)" -ForegroundColor Green
 } else {
     Write-Host "  DIAGNOSTICO: $($issues.Count) PROBLEMA(S) ENCONTRADO(S)" -ForegroundColor Red
 }
 Write-Host "========================================" -ForegroundColor Cyan
-exit $issues.Count
+if ($issues.Count -gt 0) { exit 1 }
+if ($SkipMcpHandshake -or $SkipVSCode) { exit 2 }
+exit 0

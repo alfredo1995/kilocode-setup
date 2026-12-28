@@ -16,6 +16,7 @@ $BACKUP_DIR = Join-Path $KILO_GLOBAL_DIR "backups"
 
 $KnownEnvVars = @(
     "GITHUB_TOKEN",
+    "GITHUB_PERSONAL_ACCESS_TOKEN",
     "POSTGRES_CONNECTION_STRING",
     "BRAVE_API_KEY",
     "GDRIVE_CREDENTIALS",
@@ -160,6 +161,7 @@ function Get-CollectedCredentials {
     $creds = [ordered]@{}
     foreach ($var in $KnownEnvVars) {
         $val = [Environment]::GetEnvironmentVariable($var)
+        if (-not $val) { $val = [Environment]::GetEnvironmentVariable($var, "User") }
         if ($val) { $creds[$var] = $val }
     }
     $envLocalPath = Join-Path $KILO_GLOBAL_DIR ".env.local"
@@ -232,11 +234,23 @@ switch ($command) {
             $k = $prop.Name
             $v = [string]$prop.Value
             if ($k -eq ".env.local") {
-                [System.IO.File]::WriteAllText((Join-Path $KILO_GLOBAL_DIR ".env.local"), $v, $Utf8NoBom)
-                Write-Host "  [OK] .env.local restaurado" -ForegroundColor Green
+                $dest = Join-Path $KILO_GLOBAL_DIR ".env.local"
+                if (Test-Path -LiteralPath $dest) {
+                    Write-Host "  [PRESERVED] Existing .env.local; restore missing entries manually if needed." -ForegroundColor Yellow
+                } else {
+                    [System.IO.File]::WriteAllText($dest, $v, $Utf8NoBom)
+                    Write-Host "  [OK] .env.local restored" -ForegroundColor Green
+                }
             } else {
-                [Environment]::SetEnvironmentVariable($k, $v, "User")
-                Write-Host "  [OK] $k restaurada no escopo de usuario" -ForegroundColor Green
+                $current = [Environment]::GetEnvironmentVariable($k, "User")
+                $process = [Environment]::GetEnvironmentVariable($k, "Process")
+                $machine = [Environment]::GetEnvironmentVariable($k, "Machine")
+                if ($current -or $process -or $machine) {
+                    Write-Host "  [PRESERVED] $k already exists" -ForegroundColor Yellow
+                } elseif ($v -and $k -in ($KnownEnvVars + @("GITHUB_CLI_TOKEN"))) {
+                    [Environment]::SetEnvironmentVariable($k, $v, "User")
+                    Write-Host "  [OK] $k restored in user scope" -ForegroundColor Green
+                }
             }
         }
     }

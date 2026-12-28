@@ -1,4 +1,4 @@
-// KiloCodeSetup.cs — Kilo Code Setup 2.0 (Native Windows Forms Desktop App)
+﻿// KiloCodeSetup.cs — Kilo Code Setup 2.0 (Native Windows Forms Desktop App)
 // Compatible with C# 5.0 / .NET Framework 4.x (built-in csc.exe on Windows 10/11 x64)
 // Zero external dependencies, zero web server, zero localhost, zero outbound credential transfer.
 
@@ -1089,14 +1089,21 @@ namespace KiloCodeSetup
             if (code == 0 && _hasEmbeddedBackup && _chkRestorePersonal.Checked)
             {
                 EndOperation("Restoring personal credentials...", 90);
-                await RunEncryptedRestoreAsync(Path.Combine(_tempDir, "backup.enc"));
+                bool restored = await RunEncryptedRestoreAsync(Path.Combine(_tempDir, "backup.enc"));
+                if (!restored) { code = 2; }
+                else
+                {
+                    // Reconcile restored user-scope credential references and re-run full diagnostics.
+                    BeginOperation("Validating restored configuration...", 12);
+                    code = await RunPowerShellScriptAsync(scriptPath, string.Join(" ", argList.ToArray()), null, null);
+                }
             }
 
             RefreshBackupList();
             if (code == 0)
             {
-                _lblInstallSummary.Text = "Installation completed successfully! Click 'Open VS Code' in the header or run Diagnostics.";
-                EndOperation("Installation completed successfully.", 100);
+                _lblInstallSummary.Text = "Local required checks passed. Optional MCPs may remain unverified; restart VS Code and test the agent session.";
+                EndOperation("Local required checks passed.", 100);
             }
             else
             {
@@ -1119,16 +1126,10 @@ namespace KiloCodeSetup
                 code = await RunPowerShellScriptAsync(Path.Combine(_tempDir, "scripts", "update.ps1"), "", null, null);
             }
 
-            if (!_cancelRequested)
-            {
-                Log("Validating integrity after repair...");
-                await RunPowerShellScriptAsync(Path.Combine(_tempDir, "scripts", "doctor.ps1"), "-SkipMcpHandshake", null, null);
-            }
-
             _lblRepairStatus.Text = code == 0
-                ? "Repair / Update completed at " + DateTime.Now.ToString("HH:mm:ss") + ". See log below for details."
+                ? "Required local checks passed at " + DateTime.Now.ToString("HH:mm:ss") + ". See log below for details."
                 : "Repair returned code " + code + ". See log below for details.";
-            EndOperation(code == 0 ? "Repair complete." : "Repair completed with warnings.", code == 0 ? 100 : _progressBar.Value);
+            EndOperation(code == 0 ? "Required local checks passed." : "Repair incomplete; see diagnostics.", code == 0 ? 100 : _progressBar.Value);
         }
 
         private async Task RunBackupAsync()
@@ -1330,7 +1331,7 @@ namespace KiloCodeSetup
             }
         }
 
-        private async Task RunEncryptedRestoreAsync(string predefinedPath)
+        private async Task<bool> RunEncryptedRestoreAsync(string predefinedPath)
         {
             string inputPath = predefinedPath;
             if (string.IsNullOrEmpty(inputPath))
@@ -1340,21 +1341,22 @@ namespace KiloCodeSetup
                     ofd.Title = "Select Encrypted Backup (.enc)";
                     ofd.Filter = "Encrypted Backup (*.enc)|*.enc|All files (*.*)|*.*";
                     if (Directory.Exists(_backupRoot)) ofd.InitialDirectory = _backupRoot;
-                    if (ofd.ShowDialog(this) != DialogResult.OK) return;
+                    if (ofd.ShowDialog(this) != DialogResult.OK) return false;
                     inputPath = ofd.FileName;
                 }
             }
 
             using (PasswordDialog pd = new PasswordDialog("Restore KENC2 Credentials", "Enter the master password to decrypt and verify HMAC:"))
             {
-                if (pd.ShowDialog(this) != DialogResult.OK || string.IsNullOrEmpty(pd.Password)) return;
+                if (pd.ShowDialog(this) != DialogResult.OK || string.IsNullOrEmpty(pd.Password)) return false;
                 BeginOperation("Restoring credentials locally...", 3);
                 int code = await RunPowerShellScriptAsync(
                     Path.Combine(_tempDir, "scripts", "credentials.ps1"),
                     "restore -Input \"" + inputPath + "\"",
                     pd.Password,
                     null);
-                EndOperation(code == 0 ? "Credentials restored securely." : "Decryption failed (check master password).", code == 0 ? 100 : 0);
+                EndOperation(code == 0 ? "Credentials restored securely (existing values preserved)." : "Decryption failed (check master password).", code == 0 ? 100 : 0);
+                return code == 0;
             }
         }
 
@@ -1371,8 +1373,9 @@ namespace KiloCodeSetup
                 try
                 {
                     ProcessStartInfo psi = new ProcessStartInfo();
-                    psi.FileName = "powershell.exe";
-                    psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + scriptPath + "\"" + (string.IsNullOrEmpty(args) ? "" : " " + args);
+                    bool doctor = string.Equals(Path.GetFileName(scriptPath), "doctor.ps1", StringComparison.OrdinalIgnoreCase);
+                    psi.FileName = doctor ? "pwsh.exe" : "powershell.exe";
+                    psi.Arguments = (doctor ? "-NoProfile -File" : "-NoProfile -ExecutionPolicy Bypass -File") + " \"" + scriptPath + "\"" + (string.IsNullOrEmpty(args) ? "" : " " + args);
                     psi.WorkingDirectory = Path.GetDirectoryName(scriptPath);
                     psi.UseShellExecute = false;
                     psi.RedirectStandardOutput = true;

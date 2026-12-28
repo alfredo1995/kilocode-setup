@@ -50,6 +50,9 @@ if (Test-Path (Join-Path $KILO_GLOBAL_DIR "GLOBAL_EXECUTION_PROTOCOL.md")) {
     Write-Host "  [OK] Protocolo de execucao copiado." -ForegroundColor Green
 }
 
+if (Test-Path -LiteralPath (Join-Path $KILO_GLOBAL_DIR "AGENTS.md")) {
+    Copy-Item -LiteralPath (Join-Path $KILO_GLOBAL_DIR "AGENTS.md") -Destination (Join-Path $BACKUP_DIR "AGENTS.md")
+}
 # 4. Backup de agentes
 $agentDir = Join-Path $KILO_GLOBAL_DIR "agent"
 if (Test-Path $agentDir) {

@@ -61,7 +61,7 @@
         "npx",
         "--yes",
         "@modelcontextprotocol/server-filesystem",
-        "C:\\"
+        "{env:USERPROFILE}"
       ],
       "enabled": true,
       "timeout": 60000

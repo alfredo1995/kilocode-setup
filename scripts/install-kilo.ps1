@@ -1,7 +1,11 @@
 ﻿#Requires -Version 5.1
 # install-kilo.ps1 — Instalacao e configuracao do VS Code e extensao Kilo Code (v2.0)
 
+param([string]$PowerShellPath)
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "setup-common.ps1")
+if (-not $PowerShellPath) { $PowerShellPath = Get-KiloPwsh }
+if (-not $PowerShellPath) { throw "PowerShell 7 required." }
 $ProgressPreference = "SilentlyContinue"
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -57,6 +61,7 @@ Invoke-Safe -StepName "Verificar/instalar VS Code" -ScriptBlock {
 # 2. Instalar extensao kilocode.kilo-code
 Invoke-Safe -StepName "Verificar/instalar extensao Kilo Code" -ScriptBlock {
     $extList = @(& code --list-extensions 2>$null)
+    if ($LASTEXITCODE -ne 0) { throw "VS Code CLI could not list extensions." }
     if ($extList -notcontains "kilocode.kilo-code") {
         & code --install-extension kilocode.kilo-code --force 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0) {
@@ -76,34 +81,23 @@ Invoke-Safe -StepName "Configurar settings.json do VS Code" -ScriptBlock {
         New-Item -ItemType Directory -Path $settingsDir -Force | Out-Null
     }
 
-    $kiloSettings = [ordered]@{
-        "kilo-code.new.autoApprove.enabled" = $true
-        "kilo-code.new.browserAutomation.enabled" = $false
-        "kilo-code.new.experimental.browserAutomation" = $false
-        "kilo-code.new.browserAutomation.headless" = $true
-        "kilo-code.new.agentWorkStyle" = "skipped"
-        "terminal.integrated.commandsToSkipShell" = @(
-            "kilo-code.new.agentManagerOpen",
-            "kilo-code.new.agentManager.showTerminal",
-            "kilo-code.new.agentManager.previousTerminal",
-            "kilo-code.new.agentManager.nextTerminal"
-        )
+    $existing = if (Test-Path -LiteralPath $settingsPath) { Read-KiloJson $settingsPath } else { New-Object PSCustomObject }
+    # The previous installer explicitly disabled this feature and forced headless mode.
+    foreach ($entry in @{
+        "kilo-code.new.browserAutomation.enabled" = $true
+        "kilo-code.new.browserAutomation.useSystemChrome" = $true
+        "kilo-code.new.browserAutomation.headless" = $false
+        "terminal.integrated.defaultProfile.windows" = "Kilo PowerShell 7"
+    }.GetEnumerator()) { Set-KiloProperty $existing $entry.Key $entry.Value }
+    $profiles = $existing.'terminal.integrated.profiles.windows'
+    if (-not $profiles) { $profiles = New-Object PSCustomObject }
+    Set-KiloProperty $profiles 'Kilo PowerShell 7' ([pscustomobject]@{ path = $PowerShellPath; args = @('-NoLogo') })
+    Set-KiloProperty $existing 'terminal.integrated.profiles.windows' $profiles
+    # VS Code automation profile is separate from the interactive profile.
+    Set-KiloProperty $existing 'terminal.integrated.automationProfile.windows' ([pscustomobject]@{ path = $PowerShellPath; args = @('-NoLogo','-NoProfile') })
+    if (-not $existing.PSObject.Properties['kilo-code.new.agentManager.worktreePool']) {
+        Set-KiloProperty $existing 'kilo-code.new.agentManager.worktreePool' $true
     }
-
-    if (Test-Path -LiteralPath $settingsPath) {
-        $backupPath = "$settingsPath.bak-" + (Get-Date -Format "yyyyMMdd-HHmmss")
-        Copy-Item -LiteralPath $settingsPath -Destination $backupPath -Force
-        $raw = [System.IO.File]::ReadAllText($settingsPath, [System.Text.Encoding]::UTF8)
-        $clean = Strip-JsonComments $raw
-        # Remover virgulas pendentes antes de } ou ]
-        $clean = [regex]::Replace($clean, ',\s*([}\]])', '$1')
-        $existing = if ($clean.Trim()) { $clean | ConvertFrom-Json } else { New-Object PSCustomObject }
-        foreach ($key in $kiloSettings.Keys) {
-            $existing | Add-Member -NotePropertyName $key -NotePropertyValue $kiloSettings[$key] -Force
-        }
-        [System.IO.File]::WriteAllText($settingsPath, ($existing | ConvertTo-Json -Depth 12), $Utf8NoBom)
-    } else {
-        [System.IO.File]::WriteAllText($settingsPath, ($kiloSettings | ConvertTo-Json -Depth 12), $Utf8NoBom)
-    }
-    Write-Host "    settings.json atualizado sem BOM."
+    Write-KiloFile $settingsPath ($existing | ConvertTo-Json -Depth 100)
+    Write-Host "    settings.json merged. Restart VS Code to reload the environment."
 }

@@ -71,6 +71,9 @@ if (Test-Path (Join-Path $BACKUP_DIR "GLOBAL_EXECUTION_PROTOCOL.md")) {
     Write-Host "  [OK] Protocolo de execucao restaurado." -ForegroundColor Green
 }
 
+if ((Test-Path -LiteralPath (Join-Path $BACKUP_DIR "AGENTS.md")) -and -not (Test-Path -LiteralPath (Join-Path $KILO_GLOBAL_DIR "AGENTS.md"))) {
+    Copy-Item -LiteralPath (Join-Path $BACKUP_DIR "AGENTS.md") -Destination (Join-Path $KILO_GLOBAL_DIR "AGENTS.md")
+}
 # 4. Restaurar agentes
 if (Test-Path (Join-Path $BACKUP_DIR "agent")) {
     if (-not (Test-Path (Join-Path $KILO_GLOBAL_DIR "agent"))) {
@@ -92,7 +95,7 @@ if (Test-Path (Join-Path $BACKUP_DIR "command")) {
 }
 
 # 6. Restaurar .env.local (se existir no backup)
-if (Test-Path (Join-Path $BACKUP_DIR ".env.local")) {
+if ((Test-Path (Join-Path $BACKUP_DIR ".env.local")) -and -not (Test-Path (Join-Path $KILO_GLOBAL_DIR ".env.local"))) {
     Copy-Item -LiteralPath (Join-Path $BACKUP_DIR ".env.local") -Destination (Join-Path $KILO_GLOBAL_DIR ".env.local") -Force
     Write-Host "  [OK] .env.local restaurado (credenciais - verificar permissoes)." -ForegroundColor Yellow
 }

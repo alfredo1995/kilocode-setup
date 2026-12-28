@@ -8,10 +8,13 @@ param(
     [switch]$SkipDependencies,
     [switch]$SkipVSCode,
     [switch]$IncludeDocker,
-    [string]$FilesystemRoot = $env:USERPROFILE
+    [string]$FilesystemRoot,
+    [string]$WorktreeRepository,
+    [switch]$SkipMcpHandshake
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "setup-common.ps1")
 $ProgressPreference = "SilentlyContinue"
 
 # UTF-8 seguro no PowerShell 5.1
@@ -60,9 +63,7 @@ function Strip-JsonComments {
 }
 
 function Refresh-Path {
-    $machine = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
-    $user = [System.Environment]::GetEnvironmentVariable("Path", "User")
-    $env:PATH = ($machine, $user | Where-Object { $_ }) -join ";"
+    Refresh-KiloPath
 }
 
 function Write-Log {
@@ -96,7 +97,7 @@ function Install-WingetPackage {
         throw "winget nao encontrado. Instale o App Installer na Microsoft Store ou instale $DisplayName manualmente."
     }
     Write-Log "  Instalando $DisplayName ($PackageId) via winget..." "Cyan"
-    $proc = Start-Process -FilePath "winget" -ArgumentList @("install", "--id", $PackageId, "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements") -Wait -PassThru -NoNewWindow
+    $proc = Start-Process -FilePath "winget" -ArgumentList @("install", "--id", $PackageId, "-e", "--source", "winget", "--silent", "--accept-package-agreements", "--accept-source-agreements") -Wait -PassThru -NoNewWindow
     # 0 = sucesso, -1978335189 = ja instalado
     if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne -1978335189) {
         throw "winget retornou codigo $($proc.ExitCode) ao instalar $DisplayName."
@@ -122,88 +123,41 @@ Invoke-Safe -StepName "Verificar pre-requisitos" -ScriptBlock {
     Write-Log "  PowerShell $($psVersion.Major).$($psVersion.Minor) | x64 OK"
 }
 
-# 2. Backup de seguranca caso ja exista instalacao
-$rollbackBackup = $null
-if (Test-Path -LiteralPath (Join-Path $KILO_GLOBAL_DIR "kilo.jsonc")) {
-    Invoke-Safe -StepName "Backup automatico da configuracao existente" -Optional -ScriptBlock {
-        $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-        $rollbackBackup = Join-Path $BACKUP_ROOT "pre-install-$stamp"
-        New-Item -ItemType Directory -Path $rollbackBackup -Force | Out-Null
-        foreach ($item in @("kilo.jsonc", "model-selection.jsonc", "GLOBAL_EXECUTION_PROTOCOL.md", "agent", "command")) {
-            $src = Join-Path $KILO_GLOBAL_DIR $item
-            if (Test-Path -LiteralPath $src) {
-                Copy-Item -LiteralPath $src -Destination (Join-Path $rollbackBackup $item) -Recurse -Force
-            }
-        }
-        Write-Log "  Backup salvo em: $rollbackBackup"
+# Configure only the current user's policy. Group Policy takes precedence.
+Invoke-Safe -StepName "PowerShell 7 and execution policy" -ScriptBlock {
+    $pwsh = Get-KiloPwsh
+    if (-not $pwsh -and -not $SkipDependencies) {
+        Install-WingetPackage "Microsoft.PowerShell" "PowerShell 7"
+        Refresh-KiloPath
+        $pwsh = Get-KiloPwsh
     }
+    if (-not $pwsh) { throw "PowerShell 7 missing; install Microsoft.PowerShell and retry." }
+    & $pwsh -NoProfile -Command 'if ($PSVersionTable.PSVersion.Major -lt 7) { exit 1 }; Write-Output "PowerShell 7 OK"'
+    if ($LASTEXITCODE -ne 0) { throw "PowerShell 7 failed to start." }
+    $userPolicy = Get-ExecutionPolicy -Scope CurrentUser
+    if ($userPolicy -in @('Undefined','Restricted')) {
+        Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force
+    }
+    # GUI bootstrap uses process-scoped Bypass; don't let it mask the actual policy.
+    Remove-Item Env:PSExecutionPolicyPreference -ErrorAction SilentlyContinue
+    & $pwsh -NoProfile -Command 'if ((Get-ExecutionPolicy) -notin @("RemoteSigned","AllSigned","Unrestricted","Bypass")) { exit 1 }'
+    if ($LASTEXITCODE -ne 0) { throw "Effective execution policy blocks scripts; check Group Policy." }
 }
+$pwsh = Get-KiloPwsh
 
-# 3. Criar diretorio global
-Invoke-Safe -StepName "Criar diretorio global Kilo" -ScriptBlock {
-    foreach ($sub in @($KILO_GLOBAL_DIR, (Join-Path $KILO_GLOBAL_DIR "agent"), (Join-Path $KILO_GLOBAL_DIR "command"), $BACKUP_ROOT)) {
-        if (-not (Test-Path -LiteralPath $sub)) {
-            New-Item -ItemType Directory -Path $sub -Force | Out-Null
-        }
+Invoke-Safe -StepName "Merge global configuration (preserve credentials)" -ScriptBlock {
+    New-Item -ItemType Directory -Path $KILO_GLOBAL_DIR -Force | Out-Null
+    Set-KiloConfiguration (Join-Path $KILO_GLOBAL_DIR "kilo.jsonc") (Join-Path $KILO_CONFIG_REPO "config\kilo.jsonc") $FilesystemRoot $pwsh
+    Set-KiloManagedRules (Join-Path $KILO_GLOBAL_DIR "AGENTS.md") (Read-Utf8Text (Join-Path $KILO_CONFIG_REPO "config\AGENTS.md"))
+    foreach ($name in @("model-selection.jsonc","GLOBAL_EXECUTION_PROTOCOL.md")) {
+        $dest = Join-Path $KILO_GLOBAL_DIR $name
+        if (-not (Test-Path -LiteralPath $dest)) { Write-KiloFile $dest (Read-Utf8Text (Join-Path $KILO_CONFIG_REPO "config\$name")) }
     }
-}
-
-# 4. Copiar configuracoes globais (com rollback em caso de erro)
-Invoke-Safe -StepName "Copiar configuracoes globais" -ScriptBlock {
-    try {
-        # kilo.jsonc — ajustar Filesystem MCP para usar $FilesystemRoot (menor privilegio)
-        $kiloRaw = Read-Utf8Text (Join-Path $KILO_CONFIG_REPO "config\kilo.jsonc")
-        $kiloObj = (Strip-JsonComments $kiloRaw) | ConvertFrom-Json
-        if ($kiloObj.mcp -and $kiloObj.mcp.filesystem -and $kiloObj.mcp.filesystem.command) {
-            $cmds = @($kiloObj.mcp.filesystem.command)
-            if ($cmds.Count -ge 1) {
-                $cmds[$cmds.Count - 1] = $FilesystemRoot
-                $kiloObj.mcp.filesystem.command = $cmds
-            }
+    foreach ($folder in @("agent","command")) {
+        Get-ChildItem -LiteralPath (Join-Path $KILO_CONFIG_REPO "config\$folder") -Filter "*.md" -File | ForEach-Object {
+            $dest = Join-Path $KILO_GLOBAL_DIR (Join-Path $folder $_.Name)
+            if (-not (Test-Path -LiteralPath $dest)) { Write-KiloFile $dest (Read-Utf8Text $_.FullName) }
         }
-        Write-Utf8NoBom (Join-Path $KILO_GLOBAL_DIR "kilo.jsonc") ($kiloObj | ConvertTo-Json -Depth 12)
-
-        # Protocolo — substituir referencia fixa de usuario pelo diretorio real
-        $protoPath = Join-Path $KILO_CONFIG_REPO "config\GLOBAL_EXECUTION_PROTOCOL.md"
-        if (Test-Path -LiteralPath $protoPath) {
-            $protoText = Read-Utf8Text $protoPath
-            $protoText = $protoText.Replace('C:\Users\7\.config\kilo', $KILO_GLOBAL_DIR)
-            Write-Utf8NoBom (Join-Path $KILO_GLOBAL_DIR "GLOBAL_EXECUTION_PROTOCOL.md") $protoText
-        }
-
-        # model-selection.jsonc
-        $msPath = Join-Path $KILO_CONFIG_REPO "config\model-selection.jsonc"
-        if (Test-Path -LiteralPath $msPath) {
-            Copy-Item -LiteralPath $msPath -Destination (Join-Path $KILO_GLOBAL_DIR "model-selection.jsonc") -Force
-        }
-
-        # Agentes (sem -LiteralPath com curinga!)
-        $agentSource = Join-Path $KILO_CONFIG_REPO "config\agent"
-        if (Test-Path -LiteralPath $agentSource) {
-            Get-ChildItem -LiteralPath $agentSource -Filter "*.md" -File | ForEach-Object {
-                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path (Join-Path $KILO_GLOBAL_DIR "agent") $_.Name) -Force
-            }
-        }
-
-        # Comandos (sem -LiteralPath com curinga!)
-        $commandSource = Join-Path $KILO_CONFIG_REPO "config\command"
-        if (Test-Path -LiteralPath $commandSource) {
-            Get-ChildItem -LiteralPath $commandSource -Filter "*.md" -File | ForEach-Object {
-                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path (Join-Path $KILO_GLOBAL_DIR "command") $_.Name) -Force
-            }
-        }
-    }
-    catch {
-        if ($rollbackBackup -and (Test-Path -LiteralPath $rollbackBackup)) {
-            Write-Log "  Executando rollback automatico a partir de $rollbackBackup..." "Yellow"
-            foreach ($item in @("kilo.jsonc", "model-selection.jsonc", "GLOBAL_EXECUTION_PROTOCOL.md")) {
-                $bItem = Join-Path $rollbackBackup $item
-                if (Test-Path -LiteralPath $bItem) {
-                    Copy-Item -LiteralPath $bItem -Destination (Join-Path $KILO_GLOBAL_DIR $item) -Force
-                }
-            }
-        }
-        throw
     }
 }
 
@@ -215,9 +169,21 @@ if (-not $SkipDependencies) {
         } else {
             Write-Log "  Node.js ja instalado: $(& node --version 2>$null)"
         }
-        if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
+        if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) {
             throw "npm nao encontrado no PATH apos verificar Node.js."
         }
+    }
+
+    Invoke-Safe -StepName "Verify/install pnpm and Chrome" -ScriptBlock {
+        if (-not (Get-Command pnpm.cmd -ErrorAction SilentlyContinue)) {
+            & npm.cmd install -g pnpm@9 --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { throw "pnpm installation failed." }
+            Refresh-KiloPath
+        }
+        & pnpm.cmd --version
+        if ($LASTEXITCODE -ne 0) { throw "pnpm is not operational." }
+        $chrome = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe", "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path -LiteralPath $_ }
+        if (-not $chrome) { Install-WingetPackage "Google.Chrome" "Google Chrome" }
     }
 
     Invoke-Safe -StepName "Verificar/instalar Git" -ScriptBlock {
@@ -247,7 +213,7 @@ if (-not $SkipDependencies) {
     Invoke-Safe -StepName "Verificar/instalar Wrangler" -Optional -ScriptBlock {
         if (-not (Get-Command wrangler -ErrorAction SilentlyContinue)) {
             Write-Log "  Instalando wrangler globalmente via npm..."
-            & npm install -g wrangler --no-audit --no-fund 2>&1 | Out-Null
+            & npm.cmd install -g wrangler --no-audit --no-fund 2>&1 | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "npm install -g wrangler falhou (exit $LASTEXITCODE)." }
         } else {
             Write-Log "  Wrangler ja instalado: $(& wrangler --version 2>$null | Select-Object -First 1)"
@@ -289,36 +255,19 @@ POSTGRES_CONNECTION_STRING=
 GDRIVE_CREDENTIALS=
 BRAVE_API_KEY=
 "@
-    Write-Utf8NoBom (Join-Path $KILO_GLOBAL_DIR ".env.example") $envExample
+    if (-not (Test-Path -LiteralPath (Join-Path $KILO_GLOBAL_DIR ".env.example"))) { Write-Utf8NoBom (Join-Path $KILO_GLOBAL_DIR ".env.example") $envExample }
 }
 
-# 8. Configurar perfil PowerShell (idempotente)
-Invoke-Safe -StepName "Configurar perfil PowerShell" -ScriptBlock {
-    $profilePath = $PROFILE.CurrentUserCurrentHost
-    if (-not $profilePath) {
-        $profilePath = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "WindowsPowerShell\Microsoft.PowerShell_profile.ps1"
-    }
-    $profileDir = Split-Path -Parent $profilePath
-    if (-not (Test-Path -LiteralPath $profileDir)) {
-        New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
-    }
-    $marker = "# Kilo Code Global Configuration"
-    $block = "`r`n$marker`r`n`$env:KILO_GLOBAL_CONFIG = `"$KILO_GLOBAL_DIR`"`r`n"
-    if (-not (Test-Path -LiteralPath $profilePath)) {
-        Write-Utf8NoBom $profilePath ($block.TrimStart())
-    } else {
-        $existing = Read-Utf8Text $profilePath
-        if ($existing -notmatch [regex]::Escape($marker)) {
-            [System.IO.File]::AppendAllText($profilePath, $block, $Utf8NoBom)
-        }
-    }
+# Kilo discovers its global config without a profile. Keep existing profiles untouched.
+if ($WorktreeRepository) {
+    & (Join-Path $SCRIPT_DIR "configure-worktree.ps1") -Repository $WorktreeRepository
 }
 
 # 9. Instalar VS Code, extensao kilocode.kilo-code e settings.json via install-kilo.ps1
 if (-not $SkipVSCode) {
     $installKilo = Join-Path $SCRIPT_DIR "install-kilo.ps1"
     if (Test-Path -LiteralPath $installKilo) {
-        & $installKilo
+        & $installKilo -PowerShellPath $pwsh
     } else {
         Invoke-Safe -StepName "Instalar VS Code e extensao Kilo Code" -Optional -ScriptBlock {
             if (-not (Get-Command code -ErrorAction SilentlyContinue)) {
@@ -332,7 +281,15 @@ if (-not $SkipVSCode) {
     }
 }
 
-Write-Log "========================================" "Green"
-Write-Log "  INSTALACAO CONCLUIDA COM SUCESSO" "Green"
-Write-Log "  Log: $LOG_FILE" "Cyan"
-Write-Log "========================================" "Green"
+# Diagnostics is a completion gate, run in a fresh shell without inherited Bypass.
+$doctorArgs = @("-NoProfile", "-File", (Join-Path $SCRIPT_DIR "doctor.ps1"))
+if ($SkipMcpHandshake) { $doctorArgs += "-SkipMcpHandshake" }
+if ($SkipVSCode) { $doctorArgs += "-SkipVSCode" }
+& $pwsh @doctorArgs
+if ($LASTEXITCODE -notin @(0,2)) { throw "Installation incomplete: doctor returned $LASTEXITCODE. Repair the reported checks and rerun." }
+if ($SkipMcpHandshake -or $SkipVSCode) {
+    Write-Log "INSTALACAO PARCIAL: verificacoes explicitamente ignoradas." "Yellow"
+    exit 2
+}
+Write-Log "INSTALACAO VALIDADA (local checks; agent session must be tested after VS Code restart)." "Green"
+Write-Log "Log: $LOG_FILE" "Cyan"
